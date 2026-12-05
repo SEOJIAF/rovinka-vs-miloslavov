@@ -268,7 +268,7 @@ function tileTex(ti) {
 
 // ---------------------------------------------------------------- time of day, weather
 // darkness veil rgba: day ≈ nothing (overcast daylight), dusk warm, blue hour, deep navy-black night
-const DK = { day: [70, 78, 92, .025], gold: [255, 168, 104, .09], blue: [26, 32, 60, .34], night: [7, 10, 21, .54] };
+const DK = { day: [70, 78, 92, .025], gold: [255, 168, 104, .09], blue: [26, 32, 60, .41], night: [7, 10, 21, .61] }; // tuned for the developed (brighter, contrastier) terrain
 function veil(h, nf) {
   const g = (Math.max(0, 1 - Math.abs(h - 15.75) / .95) + Math.max(0, 1 - Math.abs(h - 7.75) / .85)) * (1 - sstep(.1, .5, nf));
   const o = [0, 0, 0, 0];

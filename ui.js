@@ -197,31 +197,35 @@ function withShadow(x, body, blur, ox, oy, col, shadowOnly) {
   if (!shadowOnly) x.drawImage(body, 0, 0);
 }
 
-// ---- counters: matte stencilled plates, dark serious side tones, worn edges, real drop shadow ----
+// ---- counters: smoked-glass recon markers. A dark, side-tinted translucent plate with a crisp side-coloured edge
+// and a light pictogram, casting a soft shadow along the same sun as the houses: it reads as an annotation laid over
+// the aerial photo (the ground stays visible through it), not as a painted board piece sitting on top of it.
+// hi/mid/lo/rim also dress the miniatures, sprites and sector bars; edge/glass are the marker's own.
 const CPAL = {
-  R: { hi: '#335f9e', mid: '#2a5290', lo: '#1d3a68', rim: '#0b1527', ink: '#e9ebe4' },
-  M: { hi: '#a23a30', mid: '#923028', lo: '#68211b', rim: '#250907', ink: '#ece6dc' },
-  N: { hi: '#85826f', mid: '#77745f', lo: '#57554a', rim: '#24231d', ink: '#ecebe3' } };
+  R: { hi: '#335f9e', mid: '#2a5290', lo: '#1d3a68', rim: '#0b1527', ink: '#eef2f4', edge: '#64a2f2', glass: [14, 30, 58] },
+  M: { hi: '#a23a30', mid: '#923028', lo: '#68211b', rim: '#250907', ink: '#f4eee8', edge: '#f06c5e', glass: [60, 18, 14] },
+  N: { hi: '#85826f', mid: '#77745f', lo: '#57554a', rim: '#24231d', ink: '#ecebe3', edge: '#c4c0aa', glass: [40, 40, 34] } };
 const cpal = side => CPAL[side] || CPAL.N;
+const plateR = h => Math.min(3.2, h * .2);
 function plate(x, w, h, side, rnd, k, shadow, pic, flip, ph) {
-  const P = cpal(side), r = Math.min(2.2, h * .14), x0 = -w / 2, y0 = -h / 2;
-  if (shadow) { x.save(); x.shadowColor = 'rgba(6,6,4,.6)'; x.shadowBlur = 3.2 * k; x.shadowOffsetX = 1.9 * SUN[0] * k; x.shadowOffsetY = 1.9 * SUN[1] * k; rrf(x, x0, y0, w, h, r, P.lo); x.restore(); }
-  const g = x.createLinearGradient(0, y0, 0, y0 + h); g.addColorStop(0, P.hi); g.addColorStop(.5, P.mid); g.addColorStop(1, P.lo);
-  rrf(x, x0, y0, w, h, r, g);
-  if (pic) { x.save(); const q = 1.2 * Math.min(w / 30, h / 18); x.scale(q * (flip ? -1 : 1), q); pict(x, pic, P.mid, ph === 2 ? -1 : ph * 220, P.ink); x.restore(); }
-  x.save(); rr(x, x0, y0, w, h, r); x.clip();
-  weather(x, x0, y0, w, h, .38, .5, rnd);
-  const g2 = x.createLinearGradient(0, y0 + h * .4, 0, y0 + h); g2.addColorStop(0, 'rgba(38,28,14,0)'); g2.addColorStop(1, 'rgba(38,28,14,.4)');
-  x.fillStyle = g2; x.fillRect(x0, y0, w, h);
-  for (let i = 0; i < 8; i++) { // chipped paint along the rim
-    const t = rnd() * 2 * (w + h); let px, py;
-    if (t < w) { px = x0 + t; py = y0 + .5; } else if (t < w + h) { px = x0 + w - .5; py = y0 + t - w; }
-    else if (t < 2 * w + h) { px = x0 + w - (t - w - h); py = y0 + h - .5; } else { px = x0 + .5; py = y0 + h - (t - 2 * w - h); }
-    ell(x, px, py, .5 + rnd() * 1.1, .35 + rnd() * .6, rnd() * 3, rnd() < .55 ? 'rgba(200,196,182,.5)' : 'rgba(16,12,8,.5)');
+  const P = cpal(side), r = plateR(h), x0 = -w / 2, y0 = -h / 2, [gr, gg, gb] = P.glass;
+  if (shadow) { // shadow only (drawn far off and offset back), so the glass above it stays see-through
+    x.save(); x.shadowColor = 'rgba(4,5,3,.42)'; x.shadowBlur = 3.6 * k; x.shadowOffsetX = (1e4 + 2.4 * SUN[0]) * k; x.shadowOffsetY = 2.4 * SUN[1] * k;
+    rrf(x, x0 - 1e4, y0, w, h, r, '#000'); x.restore();
   }
-  x.restore();
-  rr(x, x0 + 1.8, y0 + 1.8, w - 3.6, h - 3.6, Math.max(.4, r - 1.2)); x.lineWidth = .5; x.strokeStyle = 'rgba(0,0,0,.28)'; x.stroke();
-  rr(x, x0, y0, w, h, r); x.lineWidth = 1.1; x.strokeStyle = P.rim; x.stroke();
+  const g = x.createLinearGradient(0, y0, 0, y0 + h), rgba = (m, a) => `rgba(${Math.min(255, gr * m + 10 * (m - 1)) | 0},${Math.min(255, gg * m + 10 * (m - 1)) | 0},${Math.min(255, gb * m + 10 * (m - 1)) | 0},${a})`;
+  g.addColorStop(0, rgba(1.7, .8)); g.addColorStop(.48, rgba(1, .78)); g.addColorStop(1, rgba(.6, .86));
+  rrf(x, x0, y0, w, h, r, g);
+  x.save(); rr(x, x0, y0, w, h, r); x.clip(); // glass sheen on the upper half
+  const g2 = x.createLinearGradient(0, y0, 0, y0 + h * .5); g2.addColorStop(0, 'rgba(255,255,255,.16)'); g2.addColorStop(1, 'rgba(255,255,255,0)');
+  x.fillStyle = g2; x.fillRect(x0, y0, w, h * .5); x.restore();
+  if (pic) {
+    x.save(); const q = 1.04 * Math.min(w / 30, h / 18); x.scale(q * (flip ? -1 : 1), q);
+    x.shadowColor = 'rgba(0,0,0,.6)'; x.shadowBlur = 1.4 * k;
+    pict(x, pic, `rgb(${gr},${gg},${gb})`, ph === 2 ? -1 : ph * 220, P.ink); x.restore();
+  }
+  rr(x, x0 - .35, y0 - .35, w + .7, h + .7, r + .35); x.lineWidth = .8; x.strokeStyle = 'rgba(0,0,0,.5)'; x.stroke(); // keyline: holds on pale fields
+  rr(x, x0 + .55, y0 + .55, w - 1.1, h - 1.1, Math.max(.5, r - .55)); x.lineWidth = 1.2; x.strokeStyle = P.edge; x.stroke();
 }
 const CIMG = new Map();
 function counterImg(side, pic, w, h, flip, ph, air) {
@@ -230,11 +234,13 @@ function counterImg(side, pic, w, h, flip, ph, air) {
   if (CIMG.size > 600) CIMG.clear();
   const P = cpal(side), px = air ? 11 : 5, py = 6, k = dpr;
   c = mkC((w + 2 * px) * k, (h + 2 * py) * k); const x = c.getContext('2d');
-  x.scale(k, k); x.translate(px + w / 2, py + h / 2); x.lineJoin = 'round';
-  if (air) { // swept wing tabs: the counter is airborne
-    x.save(); x.shadowColor = 'rgba(6,6,4,.5)'; x.shadowBlur = 2.5 * k; x.shadowOffsetY = 1.5 * k;
-    for (const d of [-1, 1]) poly(x, [d * (w / 2 - 2), -h * .2, d * (w / 2 + 8), h * .04, d * (w / 2 + 7.4), h * .16, d * (w / 2 - 2), h * .24], P.lo, P.rim, .8);
-    x.restore();
+  x.scale(k, k); x.translate(px + w / 2, py + h / 2); x.lineJoin = 'round'; x.lineCap = 'round';
+  if (air) { // swept chevron wings: the marker is airborne
+    for (const [lw, col] of [[2.8, 'rgba(0,0,0,.45)'], [1.3, P.edge]]) {
+      x.lineWidth = lw; x.strokeStyle = col; x.beginPath();
+      for (const d of [-1, 1]) { x.moveTo(d * (w / 2 + 1), -h * .22); x.lineTo(d * (w / 2 + 7.5), h * .04); x.lineTo(d * (w / 2 + 1.5), h * .2); }
+      x.stroke();
+    }
   }
   plate(x, w, h, side, srand(hashS(key)), k, true, pic, flip, ph);
   c.cw = w + 2 * px; c.ch = h + 2 * py; CIMG.set(key, c); return c;
@@ -247,7 +253,7 @@ function picCanvas(pic, side, w, h) {
 
 // ---- top-down miniatures (sprite units ≈ metres, exaggerated for legibility; nose → +x) ----
 const MINI0 = 1.3, MINI1 = 1.6;      // zoom band where counters hand over to miniatures + compact tags
-const TAGW = 22;                      // compact tag width (counter is 30)
+const TAGW = 24;                      // compact tag width (counter is 30)
 const miniPs = s => s + (.2 * s + 1.2) * smooth(.45, 1.5, s); // screen px per sprite unit (also used for cars)
 const SKIN = ['#d8ae8c', '#c4977a', '#e0bea0', '#b48466'];
 function figItem(c, item) {
@@ -771,7 +777,10 @@ function renderStatic() {
     G.drawStatic(c, view, s, true); c.restore();
   }
   c.setTransform(dpr, 0, 0, dpr, 0, 0);
-  if (terr && S) { c.globalAlpha = .22; c.imageSmoothingEnabled = true; c.drawImage(terr, X(0), Y(0), G.W * s, G.H * s); c.globalAlpha = 1; }
+  // territory tint: full on the operations overview, faded out close up (sector flags and rings carry ownership
+  // there, and a colour wash over the houses kills the aerial-photo look)
+  const ta = .2 * (1 - Math.min(1, Math.max(0, (s - .12) / .5)));
+  if (terr && S && ta > .01) { c.globalAlpha = ta; c.imageSmoothingEnabled = true; c.drawImage(terr, X(0), Y(0), G.W * s, G.H * s); c.globalAlpha = 1; }
   drawLabels(c);
 }
 
@@ -1389,6 +1398,12 @@ function hpBar(x, y, w, hp) {
   ctx.fillStyle = hp > .6 ? '#6fa557' : hp > .3 ? '#c9a83c' : '#c8483b'; ctx.fillRect(x - w / 2 + .5, y + .5, (w - 1) * hp, 3);
   ctx.fillStyle = 'rgba(255,255,255,.14)'; ctx.fillRect(x - w / 2 + .5, y + .5, (w - 1) * hp, 1);
 }
+// slim health strip hung under a unit marker
+function hpStrip(x, y, w, hp) {
+  const bw = w - 4;
+  ctx.fillStyle = 'rgba(6,7,5,.7)'; ctx.fillRect(x - bw / 2 - .5, y, bw + 1, 3.2);
+  ctx.fillStyle = hp > .6 ? '#86c06c' : hp > .3 ? '#e0b44a' : '#e2604f'; ctx.fillRect(x - bw / 2, y + .5, bw * hp, 2.2);
+}
 // selection: corner brackets (no rings)
 function brackets(x, y, w, h, col) {
   const l = Math.max(3, Math.min(8, w / 4, h / 3));
@@ -1427,7 +1442,7 @@ function drawMinis(vis, mt, ps, bk, me, nf, selSet) {
 }
 function drawUnits() {
   const t0 = G.profUI ? performance.now() : 0;
-  const me = player(), nf = G.night(), s = cam.s, k = s < .15 ? .85 : 1, w = 30 * k, h = 18 * k;
+  const me = player(), nf = G.night(), s = cam.s, k = s < .15 ? .85 : 1, w = 27 * k, h = 16 * k;
   const mt = smooth(MINI0, MINI1, s), ps = miniPs(s), bk = mBucket(ps), rm = reducedMotion();
   const selSet = new Set(sel);
   const list = S.units.filter(u => u._v).sort((a, b) => (isAir(a) - isAir(b)) || (selSet.has(a) - selSet.has(b)) || a.y - b.y);
@@ -1445,17 +1460,19 @@ function drawUnits() {
     }
     const ph = T.pic === 'police' ? lampPh(u, rm) : 0;
     const img = counterImg(u.side, T.pic, w, h, u.face < 0 && !air, ph, air);
-    const al = ghost ? .72 : 1;
-    if (mt > 0) { // pointer from the tag down to the miniature
-      const py = y + ch / 2 + 6; ctx.globalAlpha = al * mt;
-      ctx.fillStyle = cpal(u.side).lo; ctx.beginPath(); ctx.moveTo(x - 3, py); ctx.lineTo(x + 3, py); ctx.lineTo(x, py + 4); ctx.closePath(); ctx.fill();
+    const al = ghost ? .72 : 1, hp = Math.max(0, u.hp / T.hp), isSel = selSet.has(u), showHp = hp < .995 || isSel;
+    if (mt > 0) { // thin leader from the tag down to the miniature
+      const py = y + ch / 2 + (showHp ? 4.5 : 1.5), ec = cpal(u.side).edge; ctx.globalAlpha = al * mt;
+      seg(ctx, x, py, x, py + 6, 'rgba(0,0,0,.45)', 2.4); seg(ctx, x, py, x, py + 6, ec, 1);
+      ctx.fillStyle = ec; ctx.beginPath(); ctx.arc(x, py + 7, 1.6, 0, 6.2832); ctx.fill();
     }
     ctx.globalAlpha = al;
     ctx.drawImage(img, x - img.cw * f / 2, y - img.ch * f / 2, img.cw * f, img.ch * f);
-    if (ghost) { rr(ctx, x - cw / 2, y - ch / 2, cw, ch, 2 * f); ctx.setLineDash([3, 2]); ctx.strokeStyle = 'rgba(232,232,222,.85)'; ctx.lineWidth = 1; ctx.stroke(); ctx.setLineDash([]); }
-    if (selSet.has(u)) { rr(ctx, x - cw / 2 - 2.5, y - ch / 2 - 2.5, cw + 5, ch + 5, 3.5); ctx.lineWidth = 2; ctx.strokeStyle = '#ffd23f'; ctx.stroke(); }
+    const pr = plateR(ch);
+    if (ghost) { rr(ctx, x - cw / 2, y - ch / 2, cw, ch, pr); ctx.setLineDash([3, 2]); ctx.strokeStyle = 'rgba(232,232,222,.85)'; ctx.lineWidth = 1; ctx.stroke(); ctx.setLineDash([]); }
+    if (isSel) { rr(ctx, x - cw / 2 - 2.5, y - ch / 2 - 2.5, cw + 5, ch + 5, pr + 2); ctx.lineWidth = 2; ctx.strokeStyle = '#ffd23f'; ctx.stroke(); }
     if (u.noisy) drawNoise(x, y, cw, ch, u.id);
-    hpBar(x, y + ch / 2 + 1.5, cw, Math.max(0, u.hp / T.hp));
+    if (showHp) hpStrip(x, y + ch / 2 + 1.2, cw, hp); // only when hurt or selected: full-health markers stay clean
     const ly = y - ch / 2 - 8;
     if (u.panic > 0) { ctx.font = '700 14px "Barlow Condensed", sans-serif'; halo(ctx, 'panika!', x, ly, '#ffd23f', 'rgba(0,0,0,.8)', 3); }
     else if (u.held > 0) { ctx.font = '700 14px "Barlow Condensed", sans-serif'; halo(ctx, 'zápisnica ' + Math.ceil(u.held) + ' s', x, ly, '#9fd0ff', 'rgba(0,0,0,.8)', 3); }

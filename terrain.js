@@ -3,6 +3,9 @@
 // Overrides G.drawStatic / G.buildBitmap from map.js (the originals stay as G.drawStaticOSM / G.buildBitmapOSM).
 // Look: cold overcast December day seen from a satellite: muddy ploughed fields with furrows, khaki winter grass,
 // dark canopy with soft shadows, wet asphalt, gravel tracks, tile roofs with hip/gable shading and cast shadows.
+// Close up: tile courses, chimneys, solar arrays and skylights on every roof, driveways and plot boundaries, worn and
+// patched roads, reedy shores, field headlands. Each finished tile is then "developed" like an aerial photo (local
+// contrast + filmic curve, on the GPU when available).
 // Everything heavy (procedural textures, field parcels, roof facets, shadows, tree rows, dash geometry) is computed
 // once in prep(). The live path renders world-aligned 512 px tiles at quantised zoom levels and caches them, so
 // panning / the kino camera mostly just blits cached tiles; patterns are anchored in world space (no swimming).
@@ -92,6 +95,17 @@ function clipConvex(p, q) { // polygon p clipped by convex polygon q (Sutherland
 }
 function addPath(path, p, closed) { path.moveTo(p[0], p[1]); for (let i = 2; i < p.length; i += 2) path.lineTo(p[i], p[i + 1]); if (closed) path.closePath(); }
 function bbox(p) { let x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9; for (let i = 0; i < p.length; i += 2) { const x = p[i], y = p[i + 1]; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; } return [x0, y0, x1, y1]; }
+function pip(p, x, y) { // point in polygon (even-odd)
+  let c = false;
+  for (let i = 0, j = p.length - 2; i < p.length; j = i, i += 2) { const xi = p[i], yi = p[i + 1], xj = p[j], yj = p[j + 1]; if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) c = !c; }
+  return c;
+}
+const allIn = (f, q) => { for (let i = 0; i < q.length; i += 2) if (!pip(f, q[i], q[i + 1])) return false; return true; };
+function sweep(q, len) { // hull of a convex shape and its copy pushed along the sun direction (a cast shadow)
+  const o = new Float32Array(q.length * 2);
+  for (let i = 0; i < q.length; i += 2) { o[2 * i] = q[i]; o[2 * i + 1] = q[i + 1]; o[2 * i + 2] = q[i] + SUN[0] * len; o[2 * i + 3] = q[i + 1] + SUN[1] * len; }
+  return hull(o);
+}
 
 // ---------------------------------------------------------------- spatial cells for precomputed geometry
 // Two grids hold the same geometry: coarse cells (few draw calls for big views) and fine cells (little wasted path
@@ -236,7 +250,7 @@ function scatter(n, count, rmin, rmax, evFrac, seed) {
 // palette (sRGB): muted, cold, no strong blues or reds
 const PAL = {
   ploughD: [76, 65, 52], ploughM: [95, 82, 65], soilW: [84, 73, 58], wheat: [86, 94, 62], rape: [64, 76, 50],
-  stubble: [124, 115, 93], harrow: [100, 87, 69], fallow: [102, 99, 76],
+  stubble: [114, 107, 88], harrow: [100, 87, 69], fallow: [102, 99, 76],
   meadow: [99, 97, 75], meadowDry: [118, 111, 89], meadowDark: [68, 72, 52],
   park: [86, 91, 64], lawn: [88, 90, 66], lawnDry: [110, 105, 82], bed: [80, 67, 53],
   forestFloor: [42, 41, 33], concrete: [104, 102, 97], yard: [94, 89, 79], mud: [96, 82, 63], puddle: [50, 56, 53],
@@ -362,10 +376,23 @@ function textures() {
   mkTex('grime', 256, paint(256, 7, 300, (o, x, y, lo, md, hi, st, wn) => { // roof weathering overlay (alpha only)
     o[0] = 20; o[1] = 18; o[2] = 14; o[3] = clamp01((.55 - md) * 1.1 + (hi - .5) * .5 + (wn - .5) * .25) * 80;
   }));
+  // winter reed beds (lake shores, canals): pale straw, streaky, with dark wet gaps
+  mkTex('reed', 256, paint(256, 180, 60, (o, x, y, lo, md, hi, st, wn) => {
+    const gap = clamp01((.34 - md) * 4) * .8;
+    mix(o, [116, 106, 82], [54, 54, 42], gap, 1 + (st - .5) * .5 + (wn - .5) * .34 + (hi - .5) * .2);
+  }));
+  // roof tile courses / sheet ribs: alpha overlays, rotated per roof plane at draw time (pattern +y = downhill)
+  const ov = (w, h, f) => {
+    const [c, x] = canvas(w, h, true), im = x.createImageData(w, h);
+    for (let y = 0; y < h; y++) for (let xx = 0; xx < w; xx++) { const [v, al] = f(xx, y), j = (y * w + xx) * 4; im.data[j] = im.data[j + 1] = im.data[j + 2] = v; im.data[j + 3] = al; }
+    x.putImageData(im, 0, 0); return pctx.createPattern(c, 'repeat');
+  };
+  TEX.courses = ov(48, 32, (x, y) => { const r = y & 7, seam = ((x + ((y >> 3) & 1) * 3) % 6) === 0; return r === 7 ? [0, 120] : r === 6 ? [0, 50] : r === 0 ? [255, 40] : seam ? [0, 46] : [0, 10]; });
+  TEX.ribs = ov(8, 8, x => x === 0 ? [255, 44] : x === 1 ? [0, 80] : x === 2 ? [0, 30] : [0, 8]);
 }
 
 // large-scale colour variation over the whole map (1 px = 12 m)
-let MOT = null;
+let MOT = null, WREF = null;
 function mottle() {
   const w = Math.ceil(W / 12), h = Math.ceil(H / 12), n = fbm(w, h, 11, 6, 5, 777), n2 = fbm(w, h, 40, 22, 2, 778);
   const [c, x] = canvas(w, h), im = x.createImageData(w, h), d = im.data;
@@ -375,6 +402,10 @@ function mottle() {
     else { d[j] = 22; d[j + 1] = 24; d[j + 2] = 14; d[j + 3] = Math.min(1, -v) * 66; }
   }
   x.putImageData(im, 0, 0); MOT = c;
+  // sky reflected on open water: soft, large brighter patches (wind-roughened areas reflect more of the grey sky)
+  const r = fbm(w, h, 26, 15, 3, 779), [c2, x2] = canvas(w, h), im2 = x2.createImageData(w, h), d2 = im2.data;
+  for (let i = 0; i < w * h; i++) { const j = i * 4; d2[j] = 166; d2[j + 1] = 176; d2[j + 2] = 178; d2[j + 3] = clamp01((r[i] - .42) * 2.2) * 50; }
+  x2.putImageData(im2, 0, 0); WREF = c2;
 }
 
 // ---------------------------------------------------------------- precomputed geometry
@@ -394,9 +425,20 @@ function parcels() { // split OSM farmland into realistic crop parcels with thei
       if (q.length < 6 || Math.abs(area(q)) < .5) continue;
       const w = new Float32Array(q.length);
       for (let k = 0; k < q.length; k += 2) { w[k] = cx + q[k] * ux + q[k + 1] * vx; w[k + 1] = cy + q[k] * uy + q[k + 1] * vy; }
-      let ang = Math.atan2(uy, ux); if ((ss[i + 1] - ss[i]) < (ts[j + 1] - ts[j])) ang += Math.PI / 2; if (R() < .12) ang += Math.PI / 2;
+      let ang = Math.atan2(uy, ux), ax = 0; if ((ss[i + 1] - ss[i]) < (ts[j + 1] - ts[j])) { ang += Math.PI / 2; ax = 1; } if (R() < .12) { ang += Math.PI / 2; ax ^= 1; }
       const p = new Path2D(); addPath(p, w, true); const bb = bbox(w), t = (R() - .5) * .2;
-      PAR.push({ p, x0: bb[0], y0: bb[1], x1: bb[2], y1: bb[3], crop: CROPS[wpick(R, CROPW)], ang, ox: R() * 256, oy: R() * 256,
+      // headlands: the strips at both ends of the furrows where the tractor turns, worked across the field
+      let hp = null; const HL = 12 + R() * 9;
+      { let lo = 1e9, hi = -1e9; for (let k = ax; k < q.length; k += 2) { if (q[k] < lo) lo = q[k]; if (q[k] > hi) hi = q[k]; }
+        if (hi - lo > HL * 4) {
+          const A = ax ? [0, -1, lo + HL, 0, 1, -(hi - HL)] : [-1, 0, lo + HL, 1, 0, -(hi - HL)];
+          for (const h of [clipHP(q, A[0], A[1], A[2]), clipHP(q, A[3], A[4], A[5])]) {
+            if (h.length < 6) continue; const hw = new Float32Array(h.length);
+            for (let k = 0; k < h.length; k += 2) { hw[k] = cx + h[k] * ux + h[k + 1] * vx; hw[k + 1] = cy + h[k] * uy + h[k + 1] * vy; }
+            addPath(hp || (hp = new Path2D()), hw, true);
+          }
+        } }
+      PAR.push({ p, hp, x0: bb[0], y0: bb[1], x1: bb[2], y1: bb[3], crop: CROPS[wpick(R, CROPW)], ang, ox: R() * 256, oy: R() * 256,
         tint: t > 0 ? `rgba(196,184,150,${t.toFixed(3)})` : `rgba(18,18,10,${(-t * 1.3).toFixed(3)})` });
       put('pe', w, true, (bb[0] + bb[2]) / 2, (bb[1] + bb[3]) / 2, bb);
     }
@@ -412,9 +454,13 @@ function rotated() { // per-feature oriented textures (orchard rows, pitch strip
     }
   }
 }
-// roofs: muted tile browns, greys, anthracite (pitched); membranes / tar / sheet metal (flat)
-const ROOF = ['#6b4c40', '#765849', '#5c463c', '#64605b', '#736e67', '#45454a', '#86837b', '#5a5955'];
-const PITCH_W = [.2, .14, .1, .16, .14, .16, 0, .1], FLAT_W = [0, 0, .06, .16, .2, .12, .3, .16];
+// roofs: muted tile browns, terracotta, greys, anthracite (pitched); membranes / tar / sheet metal (flat).
+// Every roof also gets one of four lightness variants (same tiles, different age and dirt), so no two neighbours match.
+const ROOF = ['#6b4c40', '#765849', '#5c463c', '#64605b', '#736e67', '#45454a', '#86837b', '#5a5955', '#7f4a3a', '#4b3b34'];
+const PITCH_W = [.17, .12, .09, .14, .12, .15, 0, .08, .08, .05], FLAT_W = [0, 0, .06, .16, .2, .12, .3, .16, 0, 0];
+const RV = [.86, .95, 1.04, 1.13];
+const ROOFC = ROOF.map(h => { const c = [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16)); return RV.map((m, v) => rgb([c[0] * m * (v & 1 ? .98 : 1.03), c[1] * m, c[2] * m * (v & 1 ? 1.03 : .97)].map(x => Math.min(255, x) | 0))); });
+const NQ = 48; // roof-course directions (7.5° buckets)
 function buildings() {
   const feats = L.bld.feats, R = rng(3);
   for (let k = 0; k < feats.length; k++) {
@@ -425,22 +471,23 @@ function buildings() {
     // cast shadow = hull of footprint swept along the sun direction (+ a softer, longer penumbra)
     const len = A < 35 ? 1.8 : A < 250 ? 3.2 : A < 650 ? 3.8 : 5.2;
     for (const [key, k2] of [['sh', 1], ['sh2', 1.45]]) {
-      const ox = SUN[0] * len * k2, oy = SUN[1] * len * k2, sp = new Float32Array(h.length * 2);
-      for (let i = 0; i < h.length; i += 2) { sp[2 * i] = h[i]; sp[2 * i + 1] = h[i + 1]; sp[2 * i + 2] = h[i] + ox; sp[2 * i + 3] = h[i + 1] + oy; }
-      put(key, hull(sp), true, cx, cy, [bb[0], bb[1], bb[2] + ox, bb[3] + oy]);
+      const ox = SUN[0] * len * k2, oy = SUN[1] * len * k2;
+      put(key, sweep(h, len * k2), true, cx, cy, [bb[0], bb[1], bb[2] + ox, bb[3] + oy]);
     }
-    put('r' + wpick(R, big ? FLAT_W : PITCH_W), f, true, cx, cy, bb);
+    const bx = [bb[0], bb[1], bb[2] + 3, bb[3] + 3]; // + room for chimney / rooftop-unit shadows
+    put('r' + wpick(R, big ? FLAT_W : PITCH_W) + '_' + ((R() * RV.length) | 0), f, true, cx, cy, bb);
     put('b', f, true, cx, cy, bb);
     if (big) {
-      if (mr.a > mr.b * 1.8 && rect > .85 && R() < .5) facets(f, mr, cx, cy, bb, true, true);
-      else put('flat', f, true, cx, cy, bb);
+      if (mr.a > mr.b * 1.8 && rect > .85 && R() < .5) facets(f, mr, cx, cy, bx, true, true, R);
+      else { put('flat', f, true, cx, cy, bb); flatRoof(f, mr, cx, cy, bx, rect, R); }
       continue;
     }
-    facets(f, mr, cx, cy, bb, mr.a > mr.b * 1.5 && R() < .55, false);
+    facets(f, mr, cx, cy, bx, mr.a > mr.b * 1.5 && R() < .55, false, R);
   }
 }
-function facets(f, mr, cx, cy, bb, gable, low) { // hip or gable roof planes, shaded by orientation to the sun
+function facets(f, mr, cx, cy, bb, gable, low, R) { // hip or gable roof planes, shaded by orientation to the sun
   const { ux, uy, vx, vy, a, b } = mr, P = (s, t) => [mr.cx + ux * s + vx * t, mr.cy + uy * s + vy * t];
+  const Q = (s0, s1, t0, t1) => [...P(s0, t0), ...P(s1, t0), ...P(s1, t1), ...P(s0, t1)];
   const c0 = P(-a, -b), c1 = P(a, -b), c2 = P(a, b), c3 = P(-a, b), rl = gable ? a : Math.max(0, a - b);
   const r1 = P(-rl, 0), r2 = P(rl, 0);
   const F = [[[...c0, ...c1, ...r2, ...r1], -vx, -vy], [[...c2, ...c3, ...r1, ...r2], vx, vy]];
@@ -448,12 +495,66 @@ function facets(f, mr, cx, cy, bb, gable, low) { // hip or gable roof planes, sh
   for (const [q, nx, ny] of F) {
     const d = nx * SUN[0] + ny * SUN[1];
     const key = d > .45 ? (low ? 'fm' : 'fd') : d > .08 ? 'fm' : d < -.45 && !low ? 'fl' : null;
-    if (!key) continue;
-    const c = clipConvex(Array.from(f), q); if (c.length >= 6) put(key, c, true, cx, cy, bb);
+    const c = clipConvex(Array.from(f), q); if (c.length < 6) continue;
+    if (key) put(key, c, true, cx, cy, bb);
+    // tile courses (houses) or trapezoidal sheet ribs (halls), oriented by the downhill direction of the plane
+    const k = Math.round((Math.atan2(-nx, ny) + Math.PI) / (2 * Math.PI) * NQ) % NQ;
+    put((low ? 'rb' : 'tq') + k, c, true, cx, cy, bb);
   }
   if (Math.abs(area(f)) / (4 * a * b) > .86) { // ridge + hip lines
     putSeg('rg', r1[0], r1[1], r2[0], r2[1]);
     if (!gable && !low) { for (const q of [c0, c3]) putSeg('rg', q[0], q[1], r1[0], r1[1]); for (const q of [c1, c2]) putSeg('rg', q[0], q[1], r2[0], r2[1]); }
+  }
+  // the long plane that faces the most to the south carries the solar array; skylights go on the other one
+  const sg = vy >= 0 ? 1 : -1, lit = (sg * vx * SUN[0] + sg * vy * SUN[1]) < -.08 ? 1 : 0;
+  let pv = false;
+  if (R() < (low ? .3 : .19)) {
+    const tA = sg * b * (low ? .12 : .3), tB = sg * b * .86, t0 = Math.min(tA, tB), t1 = Math.max(tA, tB);
+    const half = (low ? a : rl + (a - rl) * .3) - (low ? 1.5 : .4), pw = 1.04, ph = 1.68;
+    const cols = Math.floor(2 * half / pw), rows = Math.floor((t1 - t0) / ph);
+    if (cols >= 2 && rows >= 1) {
+      const w2 = cols * pw / 2, hh = rows * ph, tm = (t0 + t1) / 2 - hh / 2, sm = (R() - .5) * Math.max(0, half - w2);
+      const arr = Q(sm - w2, sm + w2, tm, tm + hh);
+      if (allIn(f, arr)) {
+        pv = true; put('pv' + lit, arr, true, cx, cy, bb); put('pvf', arr, true, cx, cy, bb);
+        for (let i = 1; i < cols; i++) { const s = sm - w2 + i * pw, p0 = P(s, tm), p1 = P(s, tm + hh); putSeg('pvg', p0[0], p0[1], p1[0], p1[1]); }
+        for (let j = 1; j < rows; j++) { const t = tm + j * ph, p0 = P(sm - w2, t), p1 = P(sm + w2, t); putSeg('pvg', p0[0], p0[1], p1[0], p1[1]); }
+      }
+    }
+  }
+  if (low) return;
+  if (R() < .3) { // roof windows
+    const side = pv ? -sg : (R() < .5 ? -1 : 1), n = 1 + (R() < .4 ? 1 : 0), t = side * b * (.42 + R() * .14);
+    for (let i = 0; i < n; i++) {
+      const s = (n === 1 ? (R() - .5) * rl : (i ? 1 : -1) * Math.min(rl * .6 + .6, a * .5)), q = Q(s - .39, s + .39, t - .59, t + .59);
+      if (allIn(f, q)) { put('sky', q, true, cx, cy, bb); put('skyF', q, true, cx, cy, bb); }
+    }
+  }
+  if (R() < .74) { // chimney near the ridge, with its own little cast shadow across the tiles
+    const s0 = (R() - .5) * 1.3 * Math.max(rl, .6), t0 = (R() < .5 ? -1 : 1) * b * (.1 + R() * .22), hw = .28 + R() * .14, hh = .34 + R() * .16;
+    const q = Q(s0 - hw, s0 + hw, t0 - hh, t0 + hh);
+    if (!pv || Math.sign(t0) !== sg) if (allIn(f, q)) {
+      put('chS', sweep(q, 1.2 + R() * .7), true, cx, cy, bb);
+      put(R() < .55 ? 'chB0' : 'chB1', q, true, cx, cy, bb);
+      put('chT', Q(s0 - hw * .5, s0 + hw * .5, t0 - hh * .5, t0 + hh * .5), true, cx, cy, bb);
+    }
+  }
+}
+function flatRoof(f, mr, cx, cy, bb, rect, R) { // flat roofs: solar rows or rooftop plant (AC units, vents), each with a shadow
+  const { ux, uy, vx, vy, a, b } = mr, P = (s, t) => [mr.cx + ux * s + vx * t, mr.cy + uy * s + vy * t];
+  const Q = (s0, s1, t0, t1) => [...P(s0, t0), ...P(s1, t0), ...P(s1, t1), ...P(s0, t1)];
+  if (rect > .8 && a > 9 && b > 6 && R() < .22) {
+    for (let t = -b + 1.8; t + 2.2 < b - 1.4; t += 3.6) {
+      const q = Q(-a + 1.6, a - 1.6, t, t + 2.1); if (!allIn(f, q)) continue;
+      put('hvS', sweep(q, .9), true, cx, cy, bb); put('pv0', q, true, cx, cy, bb); put('pvf', q, true, cx, cy, bb);
+    }
+    return;
+  }
+  const n = Math.min(7, Math.floor(a * b / 160) + (R() < .6 ? 1 : 0));
+  for (let k = 0; k < n; k++) {
+    const w = .9 + R() * 2.4, h = .9 + R() * 1.8, s0 = (R() * 2 - 1) * Math.max(0, a - w - 1.2), t0 = (R() * 2 - 1) * Math.max(0, b - h - 1.2);
+    const q = Q(s0 - w / 2, s0 + w / 2, t0 - h / 2, t0 + h / 2); if (!allIn(f, q)) continue;
+    put('hvS', sweep(q, .8 + R() * .8), true, cx, cy, bb); put(R() < .7 ? 'hv0' : 'hv1', q, true, cx, cy, bb);
   }
 }
 function forestEdge() { // lumpy crowns along forest borders so the canopy edge is not a ruler-straight cut
@@ -503,6 +604,81 @@ function treeRows() { // windbreaks along field tracks / country roads / canals 
   go(L.road_tertiary.feats.concat(L.road_secondary.feats), .5, 10);
   go(L.ww.feats, .7, 9);
 }
+// village plots: a driveway from the street to most houses, and a front boundary along village streets that changes
+// every plot (rendered wall, dark metal / wooden fence, clipped hedge), with gate gaps; the roads and driveways painted
+// later cut the openings
+const DW = 4, DWC = ['#8d897f', '#837869', '#958b78', '#5e5f5c']; // driveways: concrete, brownish pavers, gravel, old asphalt
+function plots() {
+  const R = rng(41), sc = .1, mw = Math.ceil(W * sc), mh = Math.ceil(H * sc), [, mx] = canvas(mw, mh, true);
+  mx.setTransform(sc, 0, 0, sc, 0, 0); mx.fillStyle = '#fff'; mx.fill(L.land_res.all);
+  const res = mx.getImageData(0, 0, mw, mh).data;
+  const inRes = (x, y) => x >= 0 && y >= 0 && x < W && y < H && res[(Math.floor(y * sc) * mw + Math.floor(x * sc)) * 4 + 3] > 128;
+  // road segments in a 40 m grid
+  const CS = 40, gw = Math.ceil(W / CS), gh = Math.ceil(H / CS), grid = new Array(gw * gh), seg = [];
+  const KINDS = [['service', 2.3], ['minor', 3.5], ['tertiary', 5], ['secondary', 5.5], ['primary', 6.5]];
+  for (const [k, hw] of KINDS) for (const p of L['road_' + k].feats) for (let i = 0; i + 3 < p.length; i += 2) {
+    const x0 = p[i], y0 = p[i + 1], x1 = p[i + 2], y1 = p[i + 3]; if (Math.hypot(x1 - x0, y1 - y0) < .5) continue;
+    const id = seg.length; seg.push([x0, y0, x1, y1, hw, k]);
+    const a0 = Math.max(0, Math.floor(Math.min(x0, x1) / CS)), a1 = Math.min(gw - 1, Math.floor(Math.max(x0, x1) / CS));
+    const b0 = Math.max(0, Math.floor(Math.min(y0, y1) / CS)), b1 = Math.min(gh - 1, Math.floor(Math.max(y0, y1) / CS));
+    for (let b = b0; b <= b1; b++) for (let a = a0; a <= a1; a++) (grid[b * gw + a] || (grid[b * gw + a] = [])).push(id);
+  }
+  const nearest = (x, y) => { // closest road point within ~40 m: [x, y, dist, dirx, diry, halfwidth]
+    let best = null; const a = Math.floor(x / CS), b = Math.floor(y / CS);
+    for (let yy = b - 1; yy <= b + 1; yy++) for (let xx = a - 1; xx <= a + 1; xx++) {
+      if (xx < 0 || yy < 0 || xx >= gw || yy >= gh) continue;
+      for (const id of grid[yy * gw + xx] || []) {
+        const [x0, y0, x1, y1, hw] = seg[id], dx = x1 - x0, dy = y1 - y0, l2 = dx * dx + dy * dy;
+        const t = clamp01(((x - x0) * dx + (y - y0) * dy) / l2), px = x0 + dx * t, py = y0 + dy * t, d = Math.hypot(x - px, y - py) - hw;
+        if (!best || d < best[2]) { const l = Math.sqrt(l2); best = [px, py, d, dx / l, dy / l, hw]; }
+      }
+    }
+    return best;
+  };
+  // houses: density grid (10 m) for the fences, driveways for the dwellings
+  const HC = 10, hw_ = Math.ceil(W / HC), hh_ = Math.ceil(H / HC), dens = new Uint8Array(hw_ * hh_);
+  for (const f0 of L.bld.feats) {
+    const f = ring(f0); if (f.length < 6) continue;
+    const A = Math.abs(area(f)), bb = bbox(f), cx = (bb[0] + bb[2]) / 2, cy = (bb[1] + bb[3]) / 2;
+    if (A < 30 || A > 600) continue;
+    const gi = Math.floor(cy / HC) * hw_ + Math.floor(cx / HC); if (gi >= 0 && gi < dens.length && dens[gi] < 255) dens[gi]++;
+    if (A < 55 || !inRes(cx, cy) || R() > .78) continue;
+    const r = nearest(cx, cy); if (!r || r[2] < 3.5 || r[2] > 30) continue;
+    const off = (R() < .5 ? -1 : 1) * Math.min(Math.sqrt(A) * .3, 4.5), ox = r[3] * off, oy = r[4] * off, m = (R() * DW) | 0;
+    const x0 = cx + ox, y0 = cy + oy, x1 = r[0] + ox, y1 = r[1] + oy, l = Math.hypot(x1 - x0, y1 - y0);
+    putSeg('dw' + m, x0, y0, x1, y1);
+    if (R() < .35 && l > 8) putSeg('dwp' + m, x0, y0, x0 + (x1 - x0) * 6 / l, y0 + (y1 - y0) * 6 / l); // parking pad by the house
+  }
+  const houses = (x, y) => { // dwellings within ~20 m
+    const a = Math.floor(x / HC), b = Math.floor(y / HC); let n = 0;
+    for (let yy = b - 2; yy <= b + 2; yy++) for (let xx = a - 2; xx <= a + 2; xx++) if (xx >= 0 && yy >= 0 && xx < hw_ && yy < hh_) n += dens[yy * hw_ + xx];
+    return n;
+  };
+  // front boundaries: walk both kerbs of every street segment, one boundary piece per plot
+  const FT = [['fw', .34], ['ff', .36], ['fh', .2], [null, .1]];
+  for (const [x0, y0, x1, y1, hw, k] of seg) {
+    if (k === 'service') continue;
+    const dx = x1 - x0, dy = y1 - y0, l = Math.hypot(dx, dy), ux = dx / l, uy = dy / l;
+    for (const sd of [-1, 1]) {
+      const o = (hw + 1.4 + R() * 1.6) * sd, nx = -uy * o, ny = ux * o;
+      for (let d = R() * 6; d < l - 2;) {
+        const pw = 11 + R() * 13, e = Math.min(l - 1, d + pw), mxp = x0 + ux * (d + e) / 2 + nx, myp = y0 + uy * (d + e) / 2 + ny;
+        const type = FT[wpick(R, FT.map(t => t[1]))][0];
+        if (type && e - d > 3 && inRes(mxp, myp) && houses(mxp, myp) > 0) {
+          const g = R() < .45 ? d + 1.5 + R() * Math.max(0, e - d - 6) : -1; // gate opening
+          for (const [a, b] of g < 0 ? [[d + .3, e - .3]] : [[d + .3, g], [g + 3.4, e - .3]]) {
+            if (b - a < .8) continue;
+            const ax = x0 + ux * a + nx, ay = y0 + uy * a + ny, bx = x0 + ux * b + nx, by = y0 + uy * b + ny;
+            const sl = type === 'fh' ? 1.3 : type === 'fw' ? 1 : .5;
+            putSeg(type + 'S', ax + SUN[0] * sl, ay + SUN[1] * sl, bx + SUN[0] * sl, by + SUN[1] * sl);
+            putSeg(type, ax, ay, bx, by);
+          }
+        }
+        d = e;
+      }
+    }
+  }
+}
 function railGeom() { // two rails (standard gauge) as offset polylines + sleepers + road/boundary dash geometry
   const r = G.rail, n = r.length / 2, nrm = i => {
     const a = Math.max(0, i - 1), b = Math.min(n - 1, i + 1), dx = r[2 * b] - r[2 * a], dy = r[2 * b + 1] - r[2 * a + 1], l = Math.hypot(dx, dy) || 1;
@@ -518,6 +694,29 @@ function railGeom() { // two rails (standard gauge) as offset polylines + sleepe
   for (const k of ['tertiary', 'secondary', 'primary', 'motorway']) for (const p of L['road_' + k].feats) dashes(p, false, [3, 6], 'cd');
   for (const k in G.bounds) for (const rr of G.bounds[k]) dashes(ring(rr), true, [24, 8, 3, 8], 'bd');
 }
+function roadDetail() { // asphalt repair patches (mostly in one lane) and manhole covers on village streets
+  const R = rng(51);
+  for (const [k, w] of [['minor', 7], ['tertiary', 10], ['secondary', 11], ['primary', 13]]) for (const p of L['road_' + k].feats) {
+    let next = R() * 60, mh = 15 + R() * 40, dist = 0;
+    for (let i = 0; i + 3 < p.length; i += 2) {
+      const x0 = p[i], y0 = p[i + 1], dx = p[i + 2] - x0, dy = p[i + 3] - y0, l = Math.hypot(dx, dy); if (l < .1) continue;
+      const ux = dx / l, uy = dy / l;
+      for (; next < dist + l; next += 12 + R() * 100) {
+        const t = next - dist, len = 1.2 + R() * 6, o = (R() < .65 ? (R() < .5 ? -1 : 1) * w * .24 : 0) + (R() - .5) * .5;
+        if (t + len < l) { const ax = x0 + ux * t - uy * o, ay = y0 + uy * t + ux * o; putSeg(R() < .6 ? 'pd' : 'pg', ax, ay, ax + ux * len, ay + uy * len); }
+      }
+      for (; k === 'minor' && mh < dist + l; mh += 30 + R() * 45) { const t = mh - dist; putCircle('mh', x0 + ux * t, y0 + uy * t, .33); }
+      dist += l;
+    }
+  }
+}
+function reeds() { // winter reed fringes along parts of every lake / pond shore
+  const R = rng(61);
+  for (const f0 of L.water.feats) {
+    const f = ring(f0); if (f.length < 6) continue;
+    dashes(f, true, [15 + R() * 70, 8 + R() * 60, 8 + R() * 40, 20 + R() * 90], 'reed', R());
+  }
+}
 
 let ready = false;
 G.terrainStats = {};
@@ -526,7 +725,7 @@ function prep() {
   const t0 = performance.now();
   textures(); const t1 = performance.now();
   for (const g of GRIDS) g.cells = new Array(g.nx * g.ny).fill(null);
-  mottle(); parcels(); rotated(); buildings(); forestEdge(); treeRows(); railGeom();
+  mottle(); parcels(); rotated(); buildings(); plots(); forestEdge(); treeRows(); railGeom(); roadDetail(); reeds();
   for (const g of GRIDS) g.cells = g.cells.filter(Boolean);
   G.terrainStats.texMs = +(t1 - t0).toFixed(1); G.terrainStats.prepMs = +(performance.now() - t0).toFixed(1);
 }
@@ -541,7 +740,7 @@ const hitV = (q, V) => q.x1 >= V.x0 && q.x0 <= V.x1 && q.y1 >= V.y0 && q.y0 <= V
 // render the static map for world rect V; s = CSS px per metre (line minimums), D = device px per metre (texture LOD)
 function render(ctx, view, s, D) {
   const V = view || { x0: 0, y0: 0, x1: W, y1: H };
-  const lod = D >= 1.6 ? 0 : D >= .8 ? 1 : D >= .4 ? 2 : 3, fine = D >= 1.6;
+  const lod = D >= 1.6 ? 0 : D >= .8 ? 1 : D >= .4 ? 2 : 3, fine = D >= 1.6, mid = D >= .8; // mid: road surfaces textured
   const lw = (w, px) => Math.max(w, px / s);
   const vis = view ? cellsIn(V, 4) : GRIDS[0].cells;
   const fillK = (k) => { for (const c of vis) { const p = c.P[k]; if (p) ctx.fill(p); } };
@@ -557,7 +756,11 @@ function render(ctx, view, s, D) {
   const open = new Path2D(); open.rect(V.x0, V.y0, V.x1 - V.x0, V.y1 - V.y0);
   for (const k of COVER) each(L[k], view, p => open.addPath(p));
   ctx.fillStyle = pat('meadow', lod); ctx.fill(open, 'evenodd');
-  for (const q of PAR) if (hitV(q, V)) { ctx.fillStyle = patRot(q.crop, lod, q.ang, q.ox, q.oy); ctx.fill(q.p); ctx.fillStyle = q.tint; ctx.fill(q.p); }
+  for (const q of PAR) if (hitV(q, V)) {
+    ctx.fillStyle = patRot(q.crop, lod, q.ang, q.ox, q.oy); ctx.fill(q.p);
+    if (q.hp && D >= .2) { ctx.fillStyle = patRot(q.crop, lod, q.ang + Math.PI / 2, q.ox, q.oy); ctx.fill(q.hp); ctx.fillStyle = 'rgba(30,26,18,.07)'; ctx.fill(q.hp); }
+    ctx.fillStyle = q.tint; ctx.fill(q.p);
+  }
   ctx.strokeStyle = 'rgba(38,33,24,.3)'; ctx.lineWidth = lw(1.6, .8); strokeK('pe'); // parcel seams
   ctx.strokeStyle = 'rgba(96,94,72,.9)'; ctx.lineWidth = lw(4, 1); each(L.land_farm, view, p => ctx.stroke(p)); // grassy field margins
   mark('ground');
@@ -572,12 +775,42 @@ function render(ctx, view, s, D) {
   ctx.drawImage(MOT, 0, 0, W, H);
   mark('mottle');
 
+  // --- village plots: front boundaries (shadow first; rendered wall / dark fence / thuja hedge), then driveways
+  if (D >= .9) {
+    ctx.lineCap = 'butt';
+    ctx.strokeStyle = 'rgba(8,10,6,.28)'; ctx.lineWidth = lw(1.7, .6); strokeK('fhS');
+    ctx.strokeStyle = 'rgba(8,10,6,.24)'; ctx.lineWidth = lw(.5, .5); strokeK('fwS');
+    ctx.strokeStyle = 'rgba(8,10,6,.16)'; ctx.lineWidth = lw(.3, .4); strokeK('ffS');
+    ctx.strokeStyle = '#353f2e'; ctx.lineWidth = lw(1.3, .8); strokeK('fh');
+    if (D >= 1.8) { ctx.strokeStyle = 'rgba(120,132,96,.22)'; ctx.lineWidth = .45; ctx.translate(-.3, -.35); strokeK('fh'); ctx.translate(.3, .35); }
+    ctx.strokeStyle = '#a19c90'; ctx.lineWidth = lw(.3, .55); strokeK('fw');
+    ctx.strokeStyle = 'rgba(42,40,36,.8)'; ctx.lineWidth = lw(.12, .45); strokeK('ff');
+    for (let m = 0; m < DW; m++) { ctx.strokeStyle = DWC[m]; ctx.lineWidth = lw(2.8, .9); strokeK('dw' + m); ctx.lineWidth = lw(5.5, 1.4); strokeK('dwp' + m); }
+    if (fine) { ctx.strokeStyle = pat('grime', lod); for (let m = 0; m < DW; m++) { ctx.lineWidth = 2.8; strokeK('dw' + m); ctx.lineWidth = 5.5; strokeK('dwp' + m); } }
+    ctx.lineCap = 'round';
+  }
+  mark('plots');
+
   // --- water
   ctx.strokeStyle = 'rgba(58,52,38,.75)'; ctx.lineWidth = lw(7, 1.6); each(L.water, view, p => ctx.stroke(p));
   ctx.lineWidth = lw(13, 2.4); each(L.ww, view, p => ctx.stroke(p));
+  if (D >= .8) { ctx.strokeStyle = pat('reed', lod); ctx.lineWidth = 10.5; each(L.ww, view, p => ctx.stroke(p)); } // reed-lined canals
   ctx.fillStyle = pat('water', lod); each(L.water, view, p => ctx.fill(p));
-  ctx.strokeStyle = pat('water', lod); ctx.lineWidth = lw(7, 1.2); each(L.ww, view, p => ctx.stroke(p));
+  ctx.strokeStyle = pat('water', lod); ctx.lineWidth = lw(D >= .8 ? 6 : 7, 1.2); each(L.ww, view, p => ctx.stroke(p));
+  { // sky reflection patches + lighter, browner shallows along the shore (stacked strokes clipped to the water)
+    const wp = new Path2D(); let any = false; each(L.water, view, p => { wp.addPath(p); any = true; });
+    if (any) {
+      ctx.save(); ctx.clip(wp); ctx.drawImage(WREF, 0, 0, W, H);
+      ctx.strokeStyle = 'rgba(104,106,82,.1)'; for (const w2 of [24, 14, 7]) { ctx.lineWidth = lw(w2, 1); ctx.stroke(wp); }
+      ctx.restore();
+    }
+  }
   ctx.strokeStyle = 'rgba(10,16,14,.42)'; ctx.lineWidth = lw(2.6, .8); each(L.water, view, p => ctx.stroke(p));
+  if (D >= .8) { // reed fringes with their shadow on the water
+    ctx.lineCap = 'butt';
+    ctx.strokeStyle = 'rgba(8,12,8,.26)'; ctx.lineWidth = 5; ctx.translate(SUN[0] * 1.6, SUN[1] * 1.6); strokeK('reed'); ctx.translate(-SUN[0] * 1.6, -SUN[1] * 1.6);
+    ctx.lineCap = 'round'; ctx.strokeStyle = pat('reed', lod); ctx.lineWidth = 4.6; strokeK('reed');
+  }
   mark('water');
 
   // --- tree rows (windbreaks)
@@ -599,16 +832,30 @@ function render(ctx, view, s, D) {
 
   // --- roads: dirt tracks, then gravel shoulders / kerbs, then asphalt, then faded markings
   ctx.strokeStyle = 'rgba(36,30,21,.36)'; ctx.lineWidth = lw(4.8, 1.8); each(L.road_track, view, p => ctx.stroke(p));
-  ctx.strokeStyle = fine ? pat('dirt', lod) : rgb(PAL.dirt); ctx.lineWidth = lw(3.4, 1.1); each(L.road_track, view, p => ctx.stroke(p));
+  ctx.strokeStyle = mid ? pat('dirt', lod) : rgb(PAL.dirt); ctx.lineWidth = lw(3.4, 1.1); each(L.road_track, view, p => ctx.stroke(p));
   if (s >= 1.1) { ctx.strokeStyle = 'rgba(90,88,64,.8)'; ctx.lineWidth = 1; each(L.road_track, view, p => ctx.stroke(p)); }
   for (const [k, , cw, maj] of ROADS) { ctx.strokeStyle = rgb(maj ? PAL.shoulder : PAL.kerb); ctx.lineWidth = lw(cw, k === 'service' ? 1 : maj ? 2.6 : 1.9); each(L['road_' + k], view, p => ctx.stroke(p)); }
-  for (const [k, w, , maj] of ROADS) { ctx.strokeStyle = fine ? pat(maj ? 'asphD' : 'asph', lod) : rgb(maj ? PAL.asphD : PAL.asph); ctx.lineWidth = lw(w, k === 'service' ? .7 : maj ? 1.6 : 1.1); each(L['road_' + k], view, p => ctx.stroke(p)); }
+  for (const [k, w, , maj] of ROADS) { ctx.strokeStyle = mid ? pat(maj ? 'asphD' : 'asph', lod) : rgb(maj ? PAL.asphD : PAL.asph); ctx.lineWidth = lw(w, k === 'service' ? .7 : maj ? 1.6 : 1.1); each(L['road_' + k], view, p => ctx.stroke(p)); }
   if (s >= 1.2) { // faded edge lines + centre dashes on major roads
     ctx.strokeStyle = 'rgba(190,186,172,.38)';
     for (const [k, w, , maj] of ROADS) if (maj) { ctx.lineWidth = w - .6; each(L['road_' + k], view, p => ctx.stroke(p)); }
-    for (const [k, w, , maj] of ROADS) if (maj) { ctx.strokeStyle = fine ? pat('asphD', lod) : rgb(PAL.asphD); ctx.lineWidth = w - 1.3; each(L['road_' + k], view, p => ctx.stroke(p)); }
-    ctx.strokeStyle = 'rgba(200,196,182,.48)'; ctx.lineWidth = lw(.15, .9); ctx.lineCap = 'butt'; strokeK('cd'); ctx.lineCap = 'round';
+    for (const [k, w, , maj] of ROADS) if (maj) { ctx.strokeStyle = mid ? pat('asphD', lod) : rgb(PAL.asphD); ctx.lineWidth = w - 1.3; each(L['road_' + k], view, p => ctx.stroke(p)); }
   }
+  if (D >= 1.1) { // darker polished wheel tracks in each lane (concentric bands, re-laid with the same world-anchored asphalt)
+    for (const [k, w, , maj] of ROADS) {
+      if (k === 'service') continue;
+      const base = pat(maj ? 'asphD' : 'asph', lod), iw = maj && s >= 1.2 ? w - 1.3 : w, st = p => ctx.stroke(p);
+      ctx.strokeStyle = 'rgba(14,14,13,.14)'; ctx.lineWidth = iw * .84; each(L['road_' + k], view, st);
+      ctx.strokeStyle = base; ctx.lineWidth = iw * .64; each(L['road_' + k], view, st);
+      ctx.strokeStyle = 'rgba(14,14,13,.11)'; ctx.lineWidth = iw * .36; each(L['road_' + k], view, st);
+      ctx.strokeStyle = base; ctx.lineWidth = iw * .14; each(L['road_' + k], view, st);
+    }
+    ctx.lineCap = 'butt'; ctx.lineWidth = 2.2;
+    ctx.strokeStyle = 'rgba(22,22,20,.3)'; strokeK('pd'); ctx.strokeStyle = 'rgba(150,148,138,.14)'; strokeK('pg');
+    ctx.lineCap = 'round';
+    if (D >= 2) { ctx.fillStyle = 'rgba(28,28,26,.75)'; fillK('mh'); }
+  }
+  if (s >= 1.2) { ctx.strokeStyle = 'rgba(200,196,182,.48)'; ctx.lineWidth = lw(.15, .9); ctx.lineCap = 'butt'; strokeK('cd'); ctx.lineCap = 'round'; }
   mark('roads');
 
   // --- rails (steel) over the road surface
@@ -623,13 +870,33 @@ function render(ctx, view, s, D) {
   if (s >= 1.6) { ctx.fillStyle = 'rgba(6,7,5,.16)'; fillK('sh2'); ctx.fillStyle = 'rgba(6,7,5,.32)'; fillK('sh'); }
   else { ctx.fillStyle = 'rgba(6,7,5,.38)'; fillK('sh'); }
   mark('bshadow');
-  for (let i = 0; i < ROOF.length; i++) { ctx.fillStyle = ROOF[i]; fillK('r' + i); }
+  for (let i = 0; i < ROOF.length; i++) for (let v = 0; v < RV.length; v++) { ctx.fillStyle = ROOFC[i][v]; fillK('r' + i + '_' + v); }
   mark('roofs');
+  if (D >= 2) { // tile courses and sheet ribs, aligned to each roof plane
+    ctx.globalAlpha = Math.min(1, (D - 2) / 1.2) * .85;
+    for (const [pt, key, m] of [[TEX.courses, 'tq', .42 / 8], [TEX.ribs, 'rb', .6 / 8]]) {
+      ctx.fillStyle = pt;
+      for (let k = 0; k < NQ; k++) { const a = k / NQ * 2 * Math.PI - Math.PI, c = Math.cos(a) * m, sn = Math.sin(a) * m; pt.setTransform(new DOMMatrix([c, sn, -sn, c, 0, 0])); fillK(key + k); }
+    }
+    ctx.globalAlpha = 1;
+  }
   if (fine) { ctx.fillStyle = pat('grime', lod); fillK('b'); }
   ctx.fillStyle = 'rgba(0,0,0,.3)'; fillK('fd');
   ctx.fillStyle = 'rgba(0,0,0,.14)'; fillK('fm');
   ctx.fillStyle = 'rgba(255,246,226,.09)'; fillK('fl');
   if (s >= 1.2) { ctx.strokeStyle = 'rgba(24,22,19,.45)'; ctx.lineWidth = lw(.25, .7); strokeK('rg'); }
+  if (D >= 1.1) { // roof furniture: skylights, solar arrays, rooftop plant, chimneys
+    ctx.fillStyle = '#252b34'; fillK('sky');
+    if (D >= 2) { ctx.strokeStyle = 'rgba(196,192,182,.5)'; ctx.lineWidth = .12; strokeK('skyF'); }
+    ctx.fillStyle = 'rgba(6,7,5,.3)'; fillK('hvS');
+    ctx.fillStyle = '#1b212b'; fillK('pv0'); ctx.fillStyle = '#28323f'; fillK('pv1');
+    if (D >= 2.2) { ctx.strokeStyle = 'rgba(140,152,170,.3)'; ctx.lineWidth = lw(.05, .35); strokeK('pvg'); }
+    ctx.strokeStyle = 'rgba(178,182,188,.45)'; ctx.lineWidth = lw(.08, .45); strokeK('pvf');
+    ctx.fillStyle = '#8e8b84'; fillK('hv0'); ctx.fillStyle = '#6c6b67'; fillK('hv1');
+    ctx.fillStyle = 'rgba(6,7,5,.34)'; fillK('chS');
+    ctx.fillStyle = '#7a5646'; fillK('chB0'); ctx.fillStyle = '#9a958b'; fillK('chB1');
+    ctx.fillStyle = '#1c1a17'; fillK('chT');
+  }
   if (s >= .7) { ctx.strokeStyle = 'rgba(16,15,13,.5)'; ctx.lineWidth = lw(.3, .7); strokeK('b'); }
   if (s >= 1) { ctx.strokeStyle = 'rgba(190,186,176,.16)'; ctx.lineWidth = lw(.6, .8); strokeK('flat'); }
   mark('bdetail');
@@ -643,10 +910,134 @@ function render(ctx, view, s, D) {
   ctx.restore();
 }
 
+// ---------------------------------------------------------------- photographic development
+// The painted map is flat and murky (luminance 2–98 % spans only ~40–120). Each rendered tile (and the overview
+// bitmap) is "developed" once like an aerial photo: local contrast on luminance (clarity, ~6 px) plus a fine unsharp
+// mask, then a filmic S-curve with soft toe and shoulder, cool shadows and slightly warm highlights. Hue and
+// saturation ratios are kept (the luminance change is applied as a gain). G.terrainDev = false switches it off.
+const DEV = { clarity: .32, sharp: .45, lo: 26, hi: 150, olo: 10, ohi: 208, c: 4.4, sat: .84 };
+let DLUT = null; const DBUF = new Map();
+function devLut() {
+  const sg = u => 1 / (1 + Math.exp(-DEV.c * (u - .5))), s0 = sg(-.3), s1 = sg(1.3);
+  DLUT = new Float32Array(1280);
+  for (let i = 0; i < 1280; i++) { const u = (i / 4 - DEV.lo) / (DEV.hi - DEV.lo); DLUT[i] = DEV.olo + (DEV.ohi - DEV.olo) * (sg(u) - s0) / (s1 - s0); }
+}
+function boxBlur(src, w, h, r, tmp, out) { // separable box filter, edges clamped
+  const k = 1 / (2 * r + 1);
+  for (let y = 0; y < h; y++) {
+    const o = y * w; let s = src[o] * (r + 1); for (let i = 1; i <= r; i++) s += src[o + Math.min(w - 1, i)];
+    for (let x = 0; x < w; x++) { tmp[o + x] = s * k; s += src[o + Math.min(w - 1, x + r + 1)] - src[o + Math.max(0, x - r)]; }
+  }
+  for (let x = 0; x < w; x++) {
+    let s = tmp[x] * (r + 1); for (let i = 1; i <= r; i++) s += tmp[Math.min(h - 1, i) * w + x];
+    for (let y = 0; y < h; y++) { out[y * w + x] = s * k; s += tmp[Math.min(h - 1, y + r + 1) * w + x] - tmp[Math.max(0, y - r) * w + x]; }
+  }
+}
+function develop(d, w, h) { // RGBA pixels, in place
+  if (!DLUT) devLut();
+  const n = w * h;
+  let B = DBUF.get(n); if (!B) { if (DBUF.size > 3) DBUF.clear(); B = [0, 1, 2, 3].map(() => new Float32Array(n)); DBUF.set(n, B); }
+  const [Y, T, bL, bS] = B;
+  for (let i = 0, j = 0; i < n; i++, j += 4) Y[i] = .299 * d[j] + .587 * d[j + 1] + .114 * d[j + 2];
+  boxBlur(Y, w, h, 6, T, bL); boxBlur(Y, w, h, 1, T, bS);
+  const cl = DEV.clarity, sh = DEV.sharp;
+  for (let i = 0, j = 0; i < n; i++, j += 4) {
+    const y = Y[i], v = y + cl * (y - bL[i]) + sh * (y - bS[i]), o = DLUT[v <= 0 ? 0 : v >= 319.75 ? 1279 : (v * 4) | 0];
+    const ws = o < 110 ? (1 - o / 110) * (1 - o / 110) : 0, wh = o > 120 ? ((o - 120) / 120) * ((o - 120) / 120) : 0;
+    const g = y > 6 ? o / y : 1, a = y > 6 ? 0 : o - y, st = DEV.sat, so = o * (1 - st);
+    d[j] = (d[j] * g + a) * st + so + 4 * wh - 3 * ws; d[j + 1] = (d[j + 1] * g + a) * st + so; d[j + 2] = (d[j + 2] * g + a) * st + so + 4 * ws - 3 * wh;
+  }
+}
+// The same development on the GPU: the 2D canvas is uploaded as a texture, two separable box-blur passes write
+// (wide, narrow) luminance into an offscreen target, a final pass applies clarity, sharpening and the curve, and the
+// result is copied back with drawImage. No pixel readback, ~1 ms per tile instead of ~35. Null without WebGL.
+let GLD;
+function glDev() {
+  if (GLD !== undefined) return GLD;
+  GLD = null;
+  try {
+    const c = document.createElement('canvas'), gl = c.getContext('webgl', { alpha: true, premultipliedAlpha: false, preserveDrawingBuffer: true, antialias: false, depth: false });
+    if (!gl) return null;
+    // a software rasteriser runs these passes slower than the CPU path does
+    const dbg = gl.getExtension('WEBGL_debug_renderer_info'), ren = dbg ? String(gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)) : '';
+    if (/swiftshader|llvmpipe|softpipe|software|basic render/i.test(ren)) return null;
+    const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; };
+    const vs = 'attribute vec2 p; void main() { gl_Position = vec4(p, 0., 1.); }';
+    const head = 'precision highp float; uniform sampler2D t; uniform vec2 px;\n';
+    const prog = fs => {
+      const p = gl.createProgram(); gl.attachShader(p, sh(gl.VERTEX_SHADER, vs)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, head + fs)); gl.bindAttribLocation(p, 0, 'p'); gl.linkProgram(p);
+      if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p)); return p;
+    };
+    const blurH = prog(`void main() { vec2 uv = gl_FragCoord.xy * px; float L = 0., S = 0.;
+      for (int i = -6; i <= 6; i++) { float l = dot(texture2D(t, uv + vec2(float(i) * px.x, 0.)).rgb, vec3(.299, .587, .114)); L += l; if (i >= -1 && i <= 1) S += l; }
+      gl_FragColor = vec4(L / 13., S / 3., 0., 1.); }`);
+    const blurV = prog(`void main() { vec2 uv = gl_FragCoord.xy * px; float L = 0., S = 0.;
+      for (int i = -6; i <= 6; i++) { vec4 c = texture2D(t, uv + vec2(0., float(i) * px.y)); L += c.r; if (i >= -1 && i <= 1) S += c.g; }
+      gl_FragColor = vec4(L / 13., S / 3., 0., 1.); }`);
+    const fin = prog(`uniform sampler2D b; uniform float cl, sh, lo, hi, olo, ohi, k, s0, s1, sat;
+      void main() { vec2 uv = vec2(gl_FragCoord.x * px.x, 1. - gl_FragCoord.y * px.y);
+        vec4 c = texture2D(t, uv); vec2 bb = texture2D(b, uv).rg * 255.; vec3 rgb = c.rgb * 255.;
+        float y = dot(rgb, vec3(.299, .587, .114)), v = y + cl * (y - bb.x) + sh * (y - bb.y);
+        float o = olo + (ohi - olo) * (1. / (1. + exp(-k * ((v - lo) / (hi - lo) - .5))) - s0) / (s1 - s0);
+        float ws = o < 110. ? (1. - o / 110.) * (1. - o / 110.) : 0., wh = o > 120. ? ((o - 120.) / 120.) * ((o - 120.) / 120.) : 0.;
+        rgb = mix(vec3(o), y > 6. ? rgb * (o / y) : rgb + (o - y), sat);
+        gl_FragColor = vec4(clamp((rgb + vec3(4. * wh - 3. * ws, 0., 4. * ws - 3. * wh)) / 255., 0., 1.), c.a); }`);
+    const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    const tex = () => { const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); for (const [p, v] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, p, v); return t; };
+    const src = tex(), tA = tex(), tB = tex(), fA = gl.createFramebuffer(), fB = gl.createFramebuffer();
+    const max = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE), ...gl.getParameter(gl.MAX_VIEWPORT_DIMS));
+    let cw = 0, ch = 0;
+    const U = (p, n) => gl.getUniformLocation(p, n);
+    const sg = u => 1 / (1 + Math.exp(-DEV.c * (u - .5)));
+    GLD = (x, w, h) => {
+      if (w > max || h > max || gl.isContextLost()) return false;
+      if (w !== cw || h !== ch) {
+        c.width = cw = w; c.height = ch = h;
+        for (const [t, f] of [[tA, fA], [tB, fB]]) {
+          gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, f); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+        }
+      }
+      gl.viewport(0, 0, w, h);
+      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, src); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, x.canvas);
+      for (const [p, from, to] of [[blurH, src, fA], [blurV, tA, fB]]) {
+        gl.useProgram(p); gl.bindFramebuffer(gl.FRAMEBUFFER, to); gl.bindTexture(gl.TEXTURE_2D, from);
+        gl.uniform1i(U(p, 't'), 0); gl.uniform2f(U(p, 'px'), 1 / w, 1 / h); gl.drawArrays(gl.TRIANGLES, 0, 3);
+      }
+      gl.useProgram(fin); gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.bindTexture(gl.TEXTURE_2D, src); gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, tB); gl.activeTexture(gl.TEXTURE0);
+      gl.uniform1i(U(fin, 't'), 0); gl.uniform1i(U(fin, 'b'), 1); gl.uniform2f(U(fin, 'px'), 1 / w, 1 / h);
+      for (const k of ['lo', 'hi', 'olo', 'ohi']) gl.uniform1f(U(fin, k), DEV[k]);
+      gl.uniform1f(U(fin, 'cl'), DEV.clarity); gl.uniform1f(U(fin, 'sh'), DEV.sharp); gl.uniform1f(U(fin, 'k'), DEV.c);
+      gl.uniform1f(U(fin, 's0'), sg(-.3)); gl.uniform1f(U(fin, 's1'), sg(1.3)); gl.uniform1f(U(fin, 'sat'), DEV.sat);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      x.save(); x.setTransform(1, 0, 0, 1, 0, 0); x.globalAlpha = 1; x.globalCompositeOperation = 'copy'; x.drawImage(c, 0, 0); x.restore();
+      return true;
+    };
+  } catch (e) { console.warn('terrain: WebGL development unavailable, using the CPU path', e); GLD = null; }
+  return GLD;
+}
+function developCanvas(x, w, h) { // GPU if possible; else one readback, 512 px blocks with 8 px of untouched context, one upload
+  if (G.terrainDev === false) return;
+  const gd = G.terrainDevCPU ? null : glDev(); if (gd && gd(x, w, h)) return;
+  if (w * h <= 1 << 20) { const id = x.getImageData(0, 0, w, h); develop(id.data, w, h); x.putImageData(id, 0, 0); return; }
+  const src = x.getImageData(0, 0, w, h), out = new ImageData(new Uint8ClampedArray(src.data), w, h), S = src.data, O = out.data;
+  for (let by = 0; by < h; by += 512) for (let bx = 0; bx < w; bx += 512) {
+    const x0 = Math.max(0, bx - 8), y0 = Math.max(0, by - 8), x1 = Math.min(w, bx + 520), y1 = Math.min(h, by + 520), bw = x1 - x0, bh = y1 - y0;
+    const blk = new Uint8ClampedArray(bw * bh * 4);
+    for (let y = 0; y < bh; y++) blk.set(S.subarray(((y0 + y) * w + x0) * 4, ((y0 + y) * w + x1) * 4), y * bw * 4);
+    develop(blk, bw, bh);
+    const ix = bx - x0, iw = Math.min(512, w - bx);
+    for (let y = by - y0, ye = Math.min(bh, y + 512); y < ye; y++) O.set(blk.subarray((y * bw + ix) * 4, (y * bw + ix + iw) * 4), ((y0 + y) * w + bx) * 4);
+  }
+  x.putImageData(out, 0, 0);
+}
+
 // ---------------------------------------------------------------- live path: cached world-aligned tiles
 // Tiles are TS device px square, rendered at zoom levels quantised to 4 steps per octave (always >= the real
 // zoom, then drawn slightly downscaled), with TP px of padding so bilinear filtering never sees tile edges.
-const TS = 512, TP = 2, BUDGET = 2, tiles = new Map(), pool = []; // BUDGET: new tiles per call when a substitute exists
+const TS = 512, TP = 8, BUDGET = 2, tiles = new Map(), pool = []; // BUDGET: new tiles per call when a substitute exists
 let tileDpr = 0, tick = 0;
 const tkey = (q, ix, iy) => q + ':' + ix + ':' + iy;
 function tileFor(q, ix, iy, dpr) {
@@ -655,6 +1046,7 @@ function tileFor(q, ix, iy, dpr) {
     const Dq = 2 ** q, [c, x] = pool.pop() || canvas(TS + 2 * TP, TS + 2 * TP), TW = TS / Dq, pw = TP / Dq;
     x.setTransform(Dq, 0, 0, Dq, TP - ix * TS, TP - iy * TS);
     render(x, { x0: ix * TW - pw, y0: iy * TW - pw, x1: (ix + 1) * TW + pw, y1: (iy + 1) * TW + pw }, Dq / dpr, Dq);
+    developCanvas(x, TS + 2 * TP, TS + 2 * TP);
     t = { c, x, q, ix, iy, used: 0 }; tiles.set(k, t); G.terrainStats.tilesRendered = (G.terrainStats.tilesRendered || 0) + 1;
   }
   t.used = tick; return t;
@@ -716,6 +1108,7 @@ G.buildBitmap = function () {
   const [c, ctx] = canvas(Math.ceil(W * G.BS), Math.ceil(H * G.BS));
   ctx.setTransform(G.BS, 0, 0, G.BS, 0, 0);
   render(ctx, null, G.BS, G.BS);
+  developCanvas(ctx, c.width, c.height);
   G.bitmap = c;
   const [m, mc] = canvas(440, Math.round(440 * H / W));
   mc.imageSmoothingEnabled = true; mc.imageSmoothingQuality = 'high'; mc.drawImage(c, 0, 0, m.width, m.height); G.miniBitmap = m;
